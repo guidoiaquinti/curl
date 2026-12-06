@@ -1713,6 +1713,68 @@ static CURLUcode file_url(const CURLU *u, char **part,
   return CURLUE_OK;
 }
 
+/*
+ * If '*partp' holds 'sep', point it to an allocated copy with each 'sep'
+ * percent-encoded, also returned in '*encp' for the caller to free.
+ */
+static CURLUcode encode_sep(const char **partp, char sep, char **encp)
+{
+  const char *part = *partp;
+  struct dynbuf enc;
+
+  if(!part || !strchr(part, sep))
+    return CURLUE_OK;
+
+  curlx_dyn_init(&enc, (strlen(part) * 3) + 1);
+  for(; *part; part++) {
+    CURLcode result = (*part == sep) ?
+      curlx_dyn_addf(&enc, "%%%02X", (unsigned char)sep) :
+      curlx_dyn_addn(&enc, part, 1);
+    if(result)
+      return cc2cu(result);
+  }
+  *encp = curlx_dyn_ptr(&enc);
+  *partp = *encp;
+  return CURLUE_OK;
+}
+
+/*
+ * Adjust the login parts to put in a URL for scheme 'h'. A scheme without
+ * login options gets none.
+ *
+ * For a scheme with login options, the URL parser ends the user and the
+ * password at the first ';' and, when no password precedes them, the options
+ * at the first ':'. Yet a password parsed from "user;options:password" can
+ * hold a ';', options parsed from "user:password;options" a ':', and a user
+ * or password parsed before the scheme was guessed, parsed for another scheme
+ * or set on its own a ';'. Percent-encode these separators so that the URL
+ * parses back into the same parts. The encoded copies are stored in 'enc'
+ * for the caller to free.
+ */
+static CURLUcode urlget_login(const struct Curl_scheme *h,
+                              const char **userp, const char **passwdp,
+                              const char **optionsp, char *enc[3])
+{
+  CURLUcode uc;
+
+  if(!h)
+    return CURLUE_OK;
+  if(!(h->flags & PROTOPT_URLOPTIONS)) {
+    *optionsp = NULL;
+    return CURLUE_OK;
+  }
+  uc = encode_sep(userp, ';', &enc[0]);
+  if(!uc)
+    uc = encode_sep(passwdp, ';', &enc[1]);
+  if(!uc && !*passwdp)
+    uc = encode_sep(optionsp, ':', &enc[2]);
+  if(uc) {
+    curlx_safefree(enc[0]);
+    curlx_safefree(enc[1]);
+  }
+  return uc;
+}
+
 static CURLUcode urlget_url(const CURLU *u, char **part, unsigned int flags)
 {
   char *url;
@@ -1730,7 +1792,11 @@ static CURLUcode urlget_url(const CURLU *u, char **part, unsigned int flags)
     return CURLUE_NO_HOST;
   else {
     const char *scheme;
-    char *options = u->options;
+    const char *options = u->options;
+    const char *user = u->user;
+    const char *passwd = u->password;
+    char *loginenc[3] = { NULL, NULL, NULL };
+    CURLUcode uc;
     char *port = NULL;
     const struct Curl_scheme *h = NULL;
     char schemebuf[MAX_SCHEME_LEN + 5];
@@ -1760,9 +1826,6 @@ static CURLUcode urlget_url(const CURLU *u, char **part, unsigned int flags)
            the default port for the scheme */
         port = NULL;
       }
-
-      if(!(h->flags & PROTOPT_URLOPTIONS))
-        options = NULL;
     }
 
     if(u->host[0] == '[') {
@@ -1801,6 +1864,12 @@ static CURLUcode urlget_url(const CURLU *u, char **part, unsigned int flags)
       }
     }
 
+    uc = urlget_login(h, &user, &passwd, &options, loginenc);
+    if(uc) {
+      curlx_free(allochost);
+      return uc;
+    }
+
     if(!(flags & CURLU_NO_GUESS_SCHEME) || !u->guessed_scheme)
       curl_msnprintf(schemebuf, sizeof(schemebuf), "%s://", scheme);
     else
@@ -1808,12 +1877,12 @@ static CURLUcode urlget_url(const CURLU *u, char **part, unsigned int flags)
 
     url = curl_maprintf("%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
                         schemebuf,
-                        u->user ? u->user : "",
-                        u->password ? ":" : "",
-                        u->password ? u->password : "",
+                        user ? user : "",
+                        passwd ? ":" : "",
+                        passwd ? passwd : "",
                         options ? ";" : "",
                         options ? options : "",
-                        (u->user || u->password || options) ? "@" : "",
+                        (user || passwd || options) ? "@" : "",
                         allochost ? allochost : u->host,
                         port ? ":" : "",
                         port ? port : "",
@@ -1823,6 +1892,9 @@ static CURLUcode urlget_url(const CURLU *u, char **part, unsigned int flags)
                         fragmentsep,
                         u->fragment ? u->fragment : "");
     curlx_free(allochost);
+    curlx_free(loginenc[0]);
+    curlx_free(loginenc[1]);
+    curlx_free(loginenc[2]);
   }
   if(!url)
     return CURLUE_OUT_OF_MEMORY;
